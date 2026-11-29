@@ -215,7 +215,7 @@ func FixedDelay(_ uint, _ error, config DelayContext) time.Duration {
 // RandomDelay is a DelayType which picks a random delay up to maxJitter
 func RandomDelay(_ uint, _ error, config DelayContext) time.Duration {
 	maxJitter := config.MaxJitter()
-	if maxJitter == 0 {
+	if maxJitter <= 0 {
 		return 0
 	}
 	return time.Duration(rand.Int63n(int64(maxJitter)))
