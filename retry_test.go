@@ -389,6 +389,7 @@ func TestUnrecoverableNilError(t *testing.T) {
 			assert.Equal(t, 1, attempts)
 			if assert.Error(t, err) {
 				assert.Equal(t, tt.want, err.Error())
+				assert.False(t, IsRecoverable(err))
 			}
 		})
 	}
