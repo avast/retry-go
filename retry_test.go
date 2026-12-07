@@ -361,6 +361,40 @@ func TestLastErrorOnly(t *testing.T) {
 	assert.Equal(t, "9", err.Error())
 }
 
+func TestUnrecoverableNilError(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []Option
+		want string
+	}{
+		{
+			name: "all errors",
+			want: "All attempts fail:\n#1: unrecoverable error",
+		},
+		{
+			name: "last error only",
+			opts: []Option{LastErrorOnly(true)},
+			want: "unrecoverable error",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			attempts := 0
+			err := New(append([]Option{Attempts(3)}, tt.opts...)...).Do(
+				func() error {
+					attempts++
+					return Unrecoverable(nil)
+				},
+			)
+			assert.Equal(t, 1, attempts)
+			if assert.Error(t, err) {
+				assert.Equal(t, tt.want, err.Error())
+				assert.False(t, IsRecoverable(err))
+			}
+		})
+	}
+}
+
 func TestUnrecoverableError(t *testing.T) {
 	attempts := 0
 	testErr := errors.New("error")
