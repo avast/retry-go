@@ -468,7 +468,7 @@ func (unrecoverableError) Is(err error) bool {
 }
 
 func unpackUnrecoverable(err error) error {
-	if unrecoverable, isUnrecoverable := err.(unrecoverableError); isUnrecoverable {
+	if unrecoverable, isUnrecoverable := err.(unrecoverableError); isUnrecoverable && unrecoverable.error != nil {
 		return unrecoverable.error
 	}
 
