@@ -341,6 +341,9 @@ func RetryIf(retryIf RetryIfFunc) Option {
 //		},
 //	)
 func Context(ctx context.Context) Option {
+	if ctx == nil {
+		return emptyOption
+	}
 	return func(r *retrierCore) {
 		r.context = ctx
 	}
