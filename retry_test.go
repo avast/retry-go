@@ -607,6 +607,11 @@ func TestCombineDelay(t *testing.T) {
 
 func TestContext(t *testing.T) {
 	const defaultDelay = 100 * time.Millisecond
+	t.Run("nil context keeps default", func(t *testing.T) {
+		var nilCtx context.Context // typed nil: passing literal nil trips SA1012
+		err := New(Context(nilCtx), Attempts(1)).Do(func() error { return nil })
+		assert.NoError(t, err)
+	})
 	t.Run("cancel before", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
