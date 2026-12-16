@@ -558,6 +558,7 @@ func TestCombineDelay(t *testing.T) {
 		}
 	}
 	const max = time.Duration(1<<63 - 1)
+	const min = -max - 1
 	for _, c := range []struct {
 		label    string
 		delays   []time.Duration
@@ -582,6 +583,56 @@ func TestCombineDelay(t *testing.T) {
 			expected: time.Second - time.Millisecond,
 		},
 		{
+			label: "negative first",
+			delays: []time.Duration{
+				-time.Millisecond,
+				time.Second,
+			},
+			expected: time.Second - time.Millisecond,
+		},
+		{
+			label: "single negative",
+			delays: []time.Duration{
+				-time.Millisecond,
+			},
+			expected: -time.Millisecond,
+		},
+		{
+			label: "negative sum",
+			delays: []time.Duration{
+				time.Second,
+				-2 * time.Second,
+			},
+			expected: -time.Second,
+		},
+		{
+			label: "negative positive negative",
+			delays: []time.Duration{
+				-time.Millisecond,
+				time.Second,
+				-time.Millisecond,
+			},
+			expected: time.Second - 2*time.Millisecond,
+		},
+		{
+			label: "positive negative negative",
+			delays: []time.Duration{
+				time.Second,
+				-time.Millisecond,
+				-time.Millisecond,
+			},
+			expected: time.Second - 2*time.Millisecond,
+		},
+		{
+			label: "zeros",
+			delays: []time.Duration{
+				0,
+				-time.Millisecond,
+				0,
+			},
+			expected: -time.Millisecond,
+		},
+		{
 			label: "overflow",
 			delays: []time.Duration{
 				max,
@@ -589,6 +640,32 @@ func TestCombineDelay(t *testing.T) {
 				time.Millisecond,
 			},
 			expected: max,
+		},
+		{
+			label: "overflow after negative",
+			delays: []time.Duration{
+				-time.Millisecond,
+				max,
+				time.Millisecond,
+			},
+			expected: max,
+		},
+		{
+			label: "underflow",
+			delays: []time.Duration{
+				min,
+				-time.Millisecond,
+			},
+			expected: min,
+		},
+		{
+			label: "underflow after positive",
+			delays: []time.Duration{
+				time.Millisecond,
+				min,
+				-time.Millisecond,
+			},
+			expected: min,
 		},
 	} {
 		t.Run(
