@@ -222,15 +222,19 @@ func RandomDelay(_ uint, _ error, config DelayContext) time.Duration {
 }
 
 // CombineDelay is a DelayType the combines all of the specified delays into a new DelayTypeFunc
+//
+// Delays are summed as signed values; the sum saturates at the limits of time.Duration.
 func CombineDelay(delays ...DelayTypeFunc) DelayTypeFunc {
-	const maxInt64 = uint64(math.MaxInt64)
-
 	return func(n uint, err error, config DelayContext) time.Duration {
-		var total uint64
+		var total int64
 		for _, delay := range delays {
-			total += uint64(delay(n, err, config))
-			if total > maxInt64 {
-				total = maxInt64
+			d := int64(delay(n, err, config))
+			if d > 0 && total > math.MaxInt64-d {
+				total = math.MaxInt64
+			} else if d < 0 && total < math.MinInt64-d {
+				total = math.MinInt64
+			} else {
+				total += d
 			}
 		}
 

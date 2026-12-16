@@ -221,6 +221,8 @@ func CombineDelay(delays ...DelayTypeFunc) DelayTypeFunc
 
 CombineDelay is a DelayType the combines all of the specified delays into a new DelayTypeFunc
 
+Delays are summed as signed values; the sum saturates at the limits of time.Duration.
+
 ### type Error
 
 ```go
