@@ -60,6 +60,29 @@ HTTP GET with retry with data:
 
 	fmt.Println(string(body))
 
+Wait for an entity state with a typed result predicate:
+
+	type Entity struct { State string }
+	states := []string{"pending", "ready"}
+	var calls int
+	entity, err := retry.NewWithData[Entity](
+		retry.Attempts(5),
+		retry.Delay(100*time.Millisecond),
+	).RetryIfData(func(entity Entity) bool {
+		return entity.State != "ready" // true requests another attempt
+	}).Do(func() (Entity, error) {
+		state := states[calls]
+		calls++
+		return Entity{State: state}, nil
+	})
+	fmt.Println(entity.State, err) // ready <nil>
+
+RetryIfData only checks nil-error results. Rejected results produce
+ErrResultRejected, which can be matched with errors.Is and follows the normal
+error retry policy, budgets, delays, context and throttle. Exhaustion or
+cancellation returns a zero result and a non-nil error. The method returns a new
+retrier; without a predicate (or with nil), existing behavior is unchanged.
+
 Reusable retrier for high-frequency retry operations:
 
 	// Create retrier once, reuse many times
@@ -176,9 +199,22 @@ func (r *Retrier) Do(retryableFunc RetryableFunc) error {
 	return err
 }
 
+// ErrResultRejected indicates that RetryIfData requested another attempt for a
+// nil-error result. It contains no result data and can be matched with errors.Is.
+var ErrResultRejected = errors.New("retry: result rejected")
+
 // Do executes the retryable function using this RetrierWithData's configuration.
 func (r *RetrierWithData[T]) Do(retryableFunc RetryableFuncWithData[T]) (T, error) {
-	return doWithData(r.retrierCore, retryableFunc)
+	if r.retryIfData == nil {
+		return doWithData(r.retrierCore, retryableFunc)
+	}
+	return doWithData(r.retrierCore, func() (T, error) {
+		value, err := retryableFunc()
+		if err == nil && r.retryIfData(value) {
+			err = ErrResultRejected
+		}
+		return value, err
+	})
 }
 
 func doWithData[T any](r *retrierCore, retryableFunc RetryableFuncWithData[T]) (T, error) {

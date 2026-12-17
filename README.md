@@ -70,6 +70,26 @@ if err != nil {
 
 fmt.Println(string(body))
 ```
+Wait for an entity state with a typed result predicate:
+
+```go
+type Entity struct { State string }
+states := []string{"pending", "ready"}
+var calls int
+entity, err := retry.NewWithData[Entity](
+	retry.Attempts(5),
+	retry.Delay(100*time.Millisecond),
+).RetryIfData(func(entity Entity) bool {
+	return entity.State != "ready" // true requests another attempt
+}).Do(func() (Entity, error) {
+	state := states[calls]
+	calls++
+	return Entity{State: state}, nil
+})
+fmt.Println(entity.State, err) // ready <nil>
+```
+RetryIfData only checks nil-error results. Rejected results produce ErrResultRejected, which can be matched with errors.Is and follows the normal error retry policy, budgets, delays, context and throttle. Exhaustion or cancellation returns a zero result and a non-nil error. The method returns a new retrier; without a predicate (or with nil), existing behavior is unchanged.
+
 Reusable retrier for high-frequency retry operations:
 
 ```go
@@ -716,6 +736,16 @@ func (r RetrierWithData) MaxJitter() time.Duration
 ```
 
 MaxJitter implements DelayContext
+
+### func (*RetrierWithData[T]) RetryIfData
+
+```go
+func (r *RetrierWithData[T]) RetryIfData(predicate func(T) bool) *RetrierWithData[T]
+```
+
+RetryIfData returns a new retrier that retries successful results when predicate returns true. False accepts the result; nil disables result checking. The original retrier is unchanged. The predicate is called once per nil-error result, never for an error result. Configured callbacks and the throttle manager remain shared; callers must ensure they are safe for concurrent use when using retriers concurrently.
+
+Rejected results become ErrResultRejected and follow the configured error retry policy, budgets, delays, context and throttle. Exhaustion or cancellation returns the zero value of T and an error, as for other failed operations.
 
 ### type RetryIfFunc
 

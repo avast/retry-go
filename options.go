@@ -78,6 +78,7 @@ type Retrier struct {
 // RetrierWithData is for retry operations that return data and an error.
 type RetrierWithData[T any] struct {
 	*retrierCore
+	retryIfData func(T) bool
 }
 
 // Option represents an option for retry.
@@ -125,6 +126,25 @@ func New(opts ...Option) *Retrier {
 // The returned retrier can be safely reused across multiple retry operations.
 func NewWithData[T any](opts ...Option) *RetrierWithData[T] {
 	return &RetrierWithData[T]{retrierCore: newRetrierCore(opts...)}
+}
+
+// RetryIfData returns a new retrier that retries successful results when predicate
+// returns true. False accepts the result; nil disables result checking. The
+// original retrier is unchanged. The predicate is called once per nil-error
+// result, never for an error result. Configured callbacks and the throttle
+// manager remain shared; callers must ensure they are safe for concurrent use
+// when using retriers concurrently.
+//
+// Rejected results become ErrResultRejected and follow the configured error
+// retry policy, budgets, delays, context and throttle. Exhaustion or cancellation
+// returns the zero value of T and an error, as for other failed operations.
+func (r *RetrierWithData[T]) RetryIfData(predicate func(T) bool) *RetrierWithData[T] {
+	clone := *r
+	core := *r.retrierCore
+	core.attemptsForError = copyAttemptsForError(r.attemptsForError)
+	clone.retrierCore = &core
+	clone.retryIfData = predicate
+	return &clone
 }
 
 func emptyOption(r *retrierCore) {}
