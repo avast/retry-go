@@ -1073,3 +1073,320 @@ func TestLastErrorOnlyUnboundedAttemptsUntilContextCancel(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, cancelAtAttempt, count)
 }
+
+func TestRetryIfDataResults(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		values    []int
+		predicate func(int) bool
+		want      int
+		calls     int
+		rejected  bool
+	}{
+		{"first accepted", []int{3}, func(v int) bool { return v < 3 }, 3, 1, false},
+		{"eventually accepted", []int{1, 2, 3}, func(v int) bool { return v < 3 }, 3, 3, false},
+		{"exhausted", []int{1, 1, 1}, func(v int) bool { return v < 3 }, 0, 3, true},
+		{"nil disables", []int{2}, nil, 2, 1, false},
+		{"zero accepted", []int{0}, func(v int) bool { return v != 0 }, 0, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, checks := 0, 0
+			var predicate func(int) bool
+			if tc.predicate != nil {
+				predicate = func(v int) bool { checks++; return tc.predicate(v) }
+			}
+			value, err := NewWithData[int](Attempts(3), Delay(0)).RetryIfData(predicate).Do(func() (int, error) { v := tc.values[calls]; calls++; return v, nil })
+			assert.Equal(t, tc.want, value)
+			assert.Equal(t, tc.calls, calls)
+			assert.Equal(t, tc.rejected, errors.Is(err, ErrResultRejected))
+			if tc.predicate != nil {
+				assert.Equal(t, calls, checks)
+			} else {
+				assert.Zero(t, checks)
+			}
+			if tc.rejected {
+				var history Error
+				assert.ErrorAs(t, err, &history)
+				assert.Len(t, history, 3)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRetryIfDataPointer(t *testing.T) {
+	want := 7
+	r := NewWithData[*int](Delay(0)).RetryIfData(func(v *int) bool { return v == nil })
+	calls := 0
+	got, err := r.Do(func() (*int, error) {
+		calls++
+		if calls == 1 {
+			return nil, nil
+		}
+		return &want, nil
+	})
+	assert.NoError(t, err)
+	assert.Same(t, &want, got)
+	assert.Equal(t, 2, calls)
+	got, err = r.RetryIfData(nil).Do(func() (*int, error) { return nil, nil })
+	assert.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestRetryIfDataErrorPolicy(t *testing.T) {
+	transient := fmt.Errorf("transient: %w", os.ErrInvalid)
+	for _, attempts := range []uint{0, 5} {
+		for _, lastOnly := range []bool{false, true} {
+			for _, retryRejected := range []bool{false, true} {
+				t.Run(fmt.Sprintf("attempts=%d/last=%v/retry=%v", attempts, lastOnly, retryRejected), func(t *testing.T) {
+					calls, checks := 0, 0
+					value, err := NewWithData[int](Attempts(attempts), AttemptsForError(2, ErrResultRejected), LastErrorOnly(lastOnly), Delay(0), RetryIf(func(err error) bool { return !errors.Is(err, ErrResultRejected) || retryRejected })).RetryIfData(func(int) bool { checks++; return true }).Do(func() (int, error) {
+						calls++
+						if calls == 1 {
+							return 9, transient
+						}
+						return 9, nil
+					})
+					assert.Zero(t, value)
+					assert.ErrorIs(t, err, ErrResultRejected)
+					if retryRejected {
+						assert.Equal(t, 3, calls)
+						assert.Equal(t, 2, checks)
+					} else {
+						assert.Equal(t, 2, calls)
+						assert.Equal(t, 1, checks)
+					}
+					if attempts != 0 && !lastOnly {
+						assert.ErrorIs(t, err, os.ErrInvalid)
+						var history Error
+						assert.ErrorAs(t, err, &history)
+						assert.Len(t, history, calls)
+					}
+					if lastOnly || attempts == 0 {
+						assert.Same(t, ErrResultRejected, err)
+					}
+				})
+			}
+		}
+	}
+	checks := 0
+	_, err := NewWithData[int](Delay(0)).RetryIfData(func(int) bool { checks++; return true }).Do(func() (int, error) { return 8, Unrecoverable(transient) })
+	assert.ErrorIs(t, err, os.ErrInvalid)
+	assert.Zero(t, checks)
+}
+
+type resultTimer struct {
+	after func(time.Duration) <-chan time.Time
+}
+
+func (r resultTimer) After(d time.Duration) <-chan time.Time { return r.after(d) }
+
+type resultThrottle struct {
+	allow   func(uint, error) bool
+	success func(uint)
+}
+
+func (r resultThrottle) AllowRetry(n uint, err error) bool { return r.allow(n, err) }
+func (r resultThrottle) OnSuccess(n uint)                  { r.success(n) }
+
+func TestRetryIfDataOrder(t *testing.T) {
+	for _, attempts := range []uint{0, 3} {
+		for _, accept := range []bool{false, true} {
+			t.Run(fmt.Sprintf("attempts=%d/accept=%v", attempts, accept), func(t *testing.T) {
+				var events []string
+				calls := 0
+				ready := make(chan time.Time, 1)
+				timer := resultTimer{after: func(d time.Duration) <-chan time.Time {
+					events = append(events, fmt.Sprintf("timer:%d", d))
+					ready <- time.Time{}
+					return ready
+				}}
+				opts := []Option{Attempts(attempts), AttemptsForError(3, ErrResultRejected), WithTimer(timer), DelayType(func(n uint, err error, _ DelayContext) time.Duration {
+					assert.ErrorIs(t, err, ErrResultRejected)
+					events = append(events, fmt.Sprintf("delay:%d", n))
+					return time.Duration(n)
+				}), OnRetry(func(n uint, err error) {
+					assert.ErrorIs(t, err, ErrResultRejected)
+					events = append(events, fmt.Sprintf("retry:%d", n))
+				}), WithThrottle(resultThrottle{allow: func(n uint, err error) bool {
+					assert.ErrorIs(t, err, ErrResultRejected)
+					events = append(events, fmt.Sprintf("allow:%d", n))
+					return true
+				}, success: func(n uint) { events = append(events, fmt.Sprintf("success:%d", n)) }})}
+				value, err := NewWithData[int](opts...).RetryIfData(func(v int) bool { events = append(events, fmt.Sprintf("check:%d", v)); return !accept || v < 3 }).Do(func() (int, error) {
+					calls++
+					events = append(events, fmt.Sprintf("call:%d", calls))
+					return calls, nil
+				})
+				want := []string{"call:1", "check:1", "allow:0", "retry:0", "delay:1", "timer:1", "call:2", "check:2", "allow:1", "retry:1", "delay:2", "timer:2", "call:3", "check:3"}
+				if accept {
+					want = append(want, "success:2")
+					assert.Equal(t, 3, value)
+					assert.NoError(t, err)
+				} else {
+					want = append(want, "retry:2")
+					assert.Zero(t, value)
+					assert.ErrorIs(t, err, ErrResultRejected)
+				}
+				assert.Equal(t, want, events)
+			})
+		}
+	}
+}
+
+func TestRetryIfDataCancellation(t *testing.T) {
+	for _, attempts := range []uint{0, 5} {
+		for _, wrap := range []bool{false, true} {
+			t.Run(fmt.Sprintf("attempts=%d/wrap=%v", attempts, wrap), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				calls := 0
+				timer := resultTimer{after: func(time.Duration) <-chan time.Time { cancel(); return make(chan time.Time) }}
+				value, err := NewWithData[int](Attempts(attempts), Context(ctx), WrapContextErrorWithLastError(wrap), WithTimer(timer)).RetryIfData(func(int) bool { return true }).Do(func() (int, error) { calls++; return 99, nil })
+				assert.Zero(t, value)
+				assert.Equal(t, 1, calls)
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.Equal(t, attempts != 0 || wrap, errors.Is(err, ErrResultRejected))
+			})
+		}
+	}
+	for _, attempts := range []uint{0, 5} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		calls := 0
+		value, err := NewWithData[int](Attempts(attempts), Context(ctx), Delay(time.Hour), DelayType(FixedDelay)).RetryIfData(func(int) bool { return true }).Do(func() (int, error) { calls++; return 9, nil })
+		cancel()
+		assert.Zero(t, value)
+		assert.Equal(t, 1, calls)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+}
+
+func TestRetryIfDataThrottle(t *testing.T) {
+	for _, attempts := range []uint{0, 3} {
+		bucket := NewFixedTokenBucketThrottle(FixedTokenBucketThrottleConfig{MaxCapacity: 2, ThrottleCost: 1, SuccessReleaseCost: 1})
+		calls := 0
+		r := NewWithData[int](Attempts(attempts), Delay(0), WithThrottle(bucket)).RetryIfData(func(v int) bool { return v < 3 })
+		value, err := r.Do(func() (int, error) { calls++; return calls, nil })
+		assert.Equal(t, 3, value)
+		assert.NoError(t, err)
+		assert.Equal(t, int64(1), bucket.pool.available)
+		calls = 0
+		value, err = r.Do(func() (int, error) { calls++; return 1, nil })
+		assert.Zero(t, value)
+		assert.Equal(t, 2, calls)
+		assert.ErrorIs(t, err, ErrThrottled)
+		assert.ErrorIs(t, err, ErrResultRejected)
+		assert.Equal(t, int64(0), bucket.pool.available)
+	}
+}
+
+func TestRetryIfDataCopies(t *testing.T) {
+	original := NewWithData[int](Attempts(2), Delay(0), AttemptsForError(2, ErrResultRejected))
+	reject := original.RetryIfData(func(int) bool { return true })
+	accept := reject.RetryIfData(func(int) bool { return false })
+	disabled := reject.RetryIfData(nil)
+	for i := 0; i < 2; i++ {
+		for _, r := range []*RetrierWithData[int]{original, accept, disabled} {
+			value, err := r.Do(func() (int, error) { return 7, nil })
+			assert.Equal(t, 7, value)
+			assert.NoError(t, err)
+		}
+		value, err := reject.Do(func() (int, error) { return 7, nil })
+		assert.Zero(t, value)
+		assert.ErrorIs(t, err, ErrResultRejected)
+	}
+	for i := 0; i < 16; i++ {
+		t.Run(fmt.Sprintf("parallel%d", i), func(t *testing.T) {
+			t.Parallel()
+			for _, r := range []*RetrierWithData[int]{original, accept, disabled, reject} {
+				value, err := r.Do(func() (int, error) { return 7, nil })
+				if r == reject {
+					assert.Zero(t, value)
+					assert.ErrorIs(t, err, ErrResultRejected)
+				} else {
+					assert.Equal(t, 7, value)
+					assert.NoError(t, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryIfDataErrorChain(t *testing.T) {
+	pathErr := &os.PathError{Op: "read", Path: "entity", Err: os.ErrNotExist}
+	calls := 0
+	value, err := NewWithData[int](Attempts(2), Delay(0)).RetryIfData(func(int) bool { return true }).Do(func() (int, error) {
+		calls++
+		if calls == 1 {
+			return 7, pathErr
+		}
+		return 9, nil
+	})
+	assert.Zero(t, value)
+	assert.ErrorIs(t, err, ErrResultRejected)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	var got *os.PathError
+	assert.ErrorAs(t, err, &got)
+	assert.Same(t, pathErr, got)
+}
+
+func TestRetryIfDataNilSlice(t *testing.T) {
+	calls := 0
+	value, err := NewWithData[[]byte](Attempts(2), Delay(0)).RetryIfData(func(v []byte) bool { return v == nil }).Do(func() ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, nil
+		}
+		return []byte{}, nil
+	})
+	assert.NoError(t, err)
+	assert.NotNil(t, value)
+	assert.Empty(t, value)
+	assert.Equal(t, 2, calls)
+}
+
+func ExampleRetrierWithData_RetryIfData() {
+	type Entity struct{ State string }
+	states := []string{"pending", "ready"}
+	calls := 0
+	entity, err := NewWithData[Entity](Attempts(5), Delay(100*time.Millisecond)).RetryIfData(func(entity Entity) bool { return entity.State != "ready" }).Do(func() (Entity, error) { state := states[calls]; calls++; return Entity{State: state}, nil })
+	fmt.Println(entity.State, err)
+	// Output: ready <nil>
+}
+
+func TestRetryIfDataSharedThrottle(t *testing.T) {
+	bucket := NewFixedTokenBucketThrottle(FixedTokenBucketThrottleConfig{MaxCapacity: 2, ThrottleCost: 1, FirstSuccessReleaseCost: 1})
+	original := NewWithData[int](Attempts(2), Delay(0), WithThrottle(bucket))
+	derived := original.RetryIfData(func(int) bool { return true })
+	for i := 0; i < 2; i++ {
+		_, err := derived.Do(func() (int, error) { return 1, nil })
+		assert.ErrorIs(t, err, ErrResultRejected)
+		assert.NotErrorIs(t, err, ErrThrottled)
+	}
+	_, err := derived.Do(func() (int, error) { return 1, nil })
+	assert.ErrorIs(t, err, ErrThrottled)
+	_, err = original.Do(func() (int, error) { return 1, nil })
+	assert.NoError(t, err)
+	_, err = derived.Do(func() (int, error) { return 1, nil })
+	assert.ErrorIs(t, err, ErrResultRejected)
+	assert.NotErrorIs(t, err, ErrThrottled)
+}
+
+func TestRetryIfDataBudgets(t *testing.T) {
+	for _, attempts := range []uint{0, 5} {
+		for _, budget := range []uint{0, 1, 2} {
+			t.Run(fmt.Sprintf("attempts=%d/budget=%d", attempts, budget), func(t *testing.T) {
+				calls := 0
+				value, err := NewWithData[int](Attempts(attempts), Delay(0), AttemptsForError(budget, ErrResultRejected)).RetryIfData(func(int) bool { return true }).Do(func() (int, error) { calls++; return 5, nil })
+				want := int(budget)
+				if want == 0 {
+					want = 1
+				}
+				assert.Zero(t, value)
+				assert.ErrorIs(t, err, ErrResultRejected)
+				assert.Equal(t, want, calls)
+			})
+		}
+	}
+}
