@@ -210,7 +210,7 @@ func (r *RetrierWithData[T]) Do(retryableFunc RetryableFuncWithData[T]) (T, erro
 	}
 	return doWithData(r.retrierCore, func() (T, error) {
 		value, err := retryableFunc()
-		if err == nil && r.retryIfData(value) {
+		if err == nil && r.retryIfData.retry(value) {
 			err = ErrResultRejected
 		}
 		return value, err

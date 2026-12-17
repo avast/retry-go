@@ -78,7 +78,13 @@ type Retrier struct {
 // RetrierWithData is for retry operations that return data and an error.
 type RetrierWithData[T any] struct {
 	*retrierCore
-	retryIfData func(T) bool
+	retryIfData *resultPredicate[T]
+}
+
+// Keep RetrierWithData comparable for every T, including slices and maps.
+// Predicate state is immutable once attached to a retrier.
+type resultPredicate[T any] struct {
+	retry func(T) bool
 }
 
 // Option represents an option for retry.
@@ -143,7 +149,10 @@ func (r *RetrierWithData[T]) RetryIfData(predicate func(T) bool) *RetrierWithDat
 	core := *r.retrierCore
 	core.attemptsForError = copyAttemptsForError(r.attemptsForError)
 	clone.retrierCore = &core
-	clone.retryIfData = predicate
+	clone.retryIfData = nil
+	if predicate != nil {
+		clone.retryIfData = &resultPredicate[T]{retry: predicate}
+	}
 	return &clone
 }
 
