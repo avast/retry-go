@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -321,6 +322,171 @@ func TestAttemptsForError_ZeroAttempts_WithData(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "success", val)
 	assert.Equal(t, uint(2), count)
+}
+
+type nonComparableSliceErr struct {
+	code    int
+	details []string
+}
+
+func (e nonComparableSliceErr) Error() string {
+	return fmt.Sprintf("code %d: %v", e.code, e.details)
+}
+
+func (e nonComparableSliceErr) Is(target error) bool {
+	other, ok := target.(nonComparableSliceErr)
+	return ok && e.code == other.code
+}
+
+type wrappedInterfaceErr struct {
+	error
+}
+
+type zeroArrayFuncErr [0]struct {
+	_ func()
+}
+
+func (zeroArrayFuncErr) Error() string {
+	return "zero array func error"
+}
+
+func (zeroArrayFuncErr) Is(target error) bool {
+	_, ok := target.(zeroArrayFuncErr)
+	return ok
+}
+
+func TestAttemptsForError_NonComparableErrors(t *testing.T) {
+	rateLimited := nonComparableSliceErr{code: 429, details: []string{"retry later"}}
+	wrappedRateLimited := wrappedInterfaceErr{error: rateLimited}
+	zeroArrErr := zeroArrayFuncErr{}
+
+	for _, c := range []struct {
+		name          string
+		attempts      uint
+		opts          []Option
+		returnedErr   error
+		expectedCalls uint
+	}{
+		{
+			name:          "struct with slice field and finite attempts",
+			attempts:      5,
+			opts:          []Option{AttemptsForError(2, nonComparableSliceErr{code: 429})},
+			returnedErr:   rateLimited,
+			expectedCalls: 2,
+		},
+		{
+			name:          "struct with slice field and infinite attempts",
+			attempts:      0,
+			opts:          []Option{AttemptsForError(2, nonComparableSliceErr{code: 429})},
+			returnedErr:   rateLimited,
+			expectedCalls: 2,
+		},
+		{
+			name:          "wrapped struct with slice field matched via errors.Is",
+			attempts:      5,
+			opts:          []Option{AttemptsForError(2, nonComparableSliceErr{code: 429})},
+			returnedErr:   fmt.Errorf("request failed: %w", rateLimited),
+			expectedCalls: 2,
+		},
+		{
+			name:     "interface-holding struct with non-comparable value configured twice",
+			attempts: 3,
+			opts: []Option{
+				AttemptsForError(2, wrappedInterfaceErr{error: nonComparableSliceErr{code: 429}}),
+				AttemptsForError(1, wrappedRateLimited),
+			},
+			returnedErr:   os.ErrClosed,
+			expectedCalls: 3,
+		},
+		{
+			name:     "zero-length array of non-comparable struct configured twice",
+			attempts: 5,
+			opts: []Option{
+				AttemptsForError(3, zeroArrErr),
+				AttemptsForError(2, zeroArrErr),
+			},
+			returnedErr:   zeroArrErr,
+			expectedCalls: 2,
+		},
+		{
+			name:          "retry.Error slice type does not panic",
+			attempts:      3,
+			opts:          []Option{AttemptsForError(2, Error{os.ErrInvalid})},
+			returnedErr:   os.ErrClosed,
+			expectedCalls: 3,
+		},
+		{
+			name:          "nil target error is ignored",
+			attempts:      3,
+			opts:          []Option{AttemptsForError(1, nil)},
+			returnedErr:   os.ErrInvalid,
+			expectedCalls: 3,
+		},
+		{
+			name:     "repeated comparable error overrides previous limit",
+			attempts: 5,
+			opts: []Option{
+				AttemptsForError(1, os.ErrInvalid),
+				AttemptsForError(4, os.ErrInvalid),
+			},
+			returnedErr:   os.ErrInvalid,
+			expectedCalls: 4,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var count uint
+			opts := append([]Option{Attempts(c.attempts), Delay(0), MaxJitter(0)}, c.opts...)
+			err := New(opts...).Do(func() error {
+				count++
+				return c.returnedErr
+			})
+			assert.Error(t, err)
+			assert.Equal(t, c.expectedCalls, count)
+		})
+	}
+
+	t.Run("distinct comparable errors with same message keep independent limits", func(t *testing.T) {
+		errA := errors.New("same")
+		errB := errors.New("same")
+		var count uint
+		err := New(
+			Attempts(5),
+			Delay(0),
+			MaxJitter(0),
+			AttemptsForError(1, errA),
+			AttemptsForError(4, errB),
+		).Do(func() error {
+			count++
+			return errA
+		})
+		assert.ErrorIs(t, err, errA)
+		assert.Equal(t, uint(1), count)
+	})
+
+	t.Run("concurrent reuse preserves per-call limits", func(t *testing.T) {
+		retrier := New(
+			Attempts(5),
+			Delay(0),
+			MaxJitter(0),
+			AttemptsForError(2, nonComparableSliceErr{code: 429}),
+		)
+		const workers = 16
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				var count uint
+				err := retrier.Do(func() error {
+					count++
+					return nonComparableSliceErr{code: 429, details: []string{"throttled"}}
+				})
+				assert.ErrorIs(t, err, nonComparableSliceErr{code: 429})
+				assert.Equal(t, uint(2), count)
+			}()
+		}
+		wg.Wait()
+	})
 }
 
 func TestDefaultSleep(t *testing.T) {
