@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
+	"reflect"
 	"time"
 )
 
@@ -30,11 +31,16 @@ type Timer interface {
 	After(time.Duration) <-chan time.Time
 }
 
+type errorAttemptLimit struct {
+	err      error
+	attempts uint
+}
+
 // retrierCore holds the core configuration and business logic for retry operations.
 // this is then used by Retrier and RetrierWithData public APIs
 type retrierCore struct {
 	attempts                      uint
-	attemptsForError              map[error]uint
+	attemptsForError              []errorAttemptLimit
 	delay                         time.Duration
 	maxDelay                      time.Duration
 	maxJitter                     time.Duration
@@ -85,16 +91,15 @@ type Option func(*retrierCore)
 
 func newRetrierCore(opts ...Option) *retrierCore {
 	core := &retrierCore{
-		attempts:         uint(10),
-		attemptsForError: make(map[error]uint),
-		delay:            100 * time.Millisecond,
-		maxJitter:        100 * time.Millisecond,
-		onRetry:          func(n uint, err error) {},
-		retryIf:          IsRecoverable,
-		delayType:        CombineDelay(BackOffDelay, RandomDelay),
-		lastErrorOnly:    false,
-		context:          context.Background(),
-		timer:            &timerImpl{},
+		attempts:      uint(10),
+		delay:         100 * time.Millisecond,
+		maxJitter:     100 * time.Millisecond,
+		onRetry:       func(n uint, err error) {},
+		retryIf:       IsRecoverable,
+		delayType:     CombineDelay(BackOffDelay, RandomDelay),
+		lastErrorOnly: false,
+		context:       context.Background(),
+		timer:         &timerImpl{},
 	}
 
 	for _, opt := range opts {
@@ -158,9 +163,26 @@ func UntilSucceeded() Option {
 //
 // added in 4.3.0
 func AttemptsForError(attempts uint, err error) Option {
-	return func(r *retrierCore) {
-		r.attemptsForError[err] = attempts
+	if err == nil {
+		return emptyOption
 	}
+	return func(r *retrierCore) {
+		for i := range r.attemptsForError {
+			if sameComparableError(r.attemptsForError[i].err, err) {
+				r.attemptsForError[i].attempts = attempts
+				return
+			}
+		}
+		r.attemptsForError = append(r.attemptsForError, errorAttemptLimit{
+			err:      err,
+			attempts: attempts,
+		})
+	}
+}
+
+func sameComparableError(a, b error) bool {
+	v := reflect.ValueOf(a)
+	return v.Type().Comparable() && v.Comparable() && a == b
 }
 
 // Delay set delay between retry

@@ -295,7 +295,7 @@ shouldRetry:
 	return emptyT, errorLog
 }
 
-func (r *retrierCore) willRetry(n uint, err error, attemptsForError map[error]uint) bool {
+func (r *retrierCore) willRetry(n uint, err error, attemptsForError []errorAttemptLimit) bool {
 	return !r.isLastAttempt(n) && !attemptsForErrorExhausted(attemptsForError, err)
 }
 
@@ -303,30 +303,28 @@ func (r *retrierCore) isLastAttempt(n uint) bool {
 	return r.attempts != 0 && n == r.attempts-1
 }
 
-func copyAttemptsForError(attemptsForError map[error]uint) map[error]uint {
+func copyAttemptsForError(attemptsForError []errorAttemptLimit) []errorAttemptLimit {
 	if len(attemptsForError) == 0 {
 		return nil
 	}
-	c := make(map[error]uint, len(attemptsForError))
-	for err, attempts := range attemptsForError {
-		c[err] = attempts
-	}
+	c := make([]errorAttemptLimit, len(attemptsForError))
+	copy(c, attemptsForError)
 	return c
 }
 
-func attemptsForErrorExhausted(attemptsForError map[error]uint, err error) bool {
-	for errToCheck, remaining := range attemptsForError {
-		if remaining <= 1 && errors.Is(err, errToCheck) {
+func attemptsForErrorExhausted(attemptsForError []errorAttemptLimit, err error) bool {
+	for _, entry := range attemptsForError {
+		if entry.attempts <= 1 && errors.Is(err, entry.err) {
 			return true
 		}
 	}
 	return false
 }
 
-func consumeAttemptsForError(attemptsForError map[error]uint, err error) {
-	for errToCheck, remaining := range attemptsForError {
-		if errors.Is(err, errToCheck) {
-			attemptsForError[errToCheck] = remaining - 1
+func consumeAttemptsForError(attemptsForError []errorAttemptLimit, err error) {
+	for i := range attemptsForError {
+		if errors.Is(err, attemptsForError[i].err) {
+			attemptsForError[i].attempts--
 		}
 	}
 }
